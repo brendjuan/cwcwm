@@ -6,7 +6,7 @@ add_project_arguments([
   '-DHHMAP_AUTOMATIC_REHASH',
   '-DCWC_PRIVATE=',
 
-  '-DCWC_VERSION="v0.4.0-dev"',
+  '-DCWC_VERSION="v0.5.0-dev"',
 ], language: 'c')
 
 git_version_hash = run_command(['git', 'rev-parse', '--short', 'HEAD'], capture: true).stdout().strip()
@@ -84,3 +84,5 @@ install_subdir('doc', install_dir: get_option('datadir') / 'doc/cwc')
 install_subdir('include/cwc', install_dir: get_option('includedir'))
 install_data('cwc.desktop', install_dir: get_option('datadir') / 'wayland-sessions')
 install_data('cwc-portals.conf', install_dir: get_option('datadir') / 'xdg-desktop-portal')
+install_data( 'completion/zsh/_cwc', 'completion/zsh/_cwctl',
+  install_dir: get_option('datadir') / 'zsh/site-functions')

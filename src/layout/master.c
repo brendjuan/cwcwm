@@ -58,10 +58,13 @@ static void arrange_monocle(struct cwc_toplevel **toplevels,
     int i                         = 0;
     struct cwc_toplevel *toplevel = toplevels[i];
     while (toplevel) {
-        cwc_container_set_position_gap(
-            toplevel->container, output->usable_area.x, output->usable_area.y);
-        cwc_container_set_size(toplevel->container, output->usable_area.width,
-                               output->usable_area.height);
+        struct wlr_box box = {
+            .x      = output->usable_area.x,
+            .y      = output->usable_area.y,
+            .width  = output->usable_area.width,
+            .height = output->usable_area.height,
+        };
+        cwc_container_set_box_gap(toplevel->container, &box);
 
         toplevel = toplevels[++i];
     }
@@ -144,7 +147,7 @@ static void arrange_tile(struct cwc_toplevel **toplevels,
         }
     }
 
-    int next_x     = master_width;
+    int next_x     = start_x + master_width;
     int col_width  = sec_width / col_count;
     int cidx_start = master_count;
 
@@ -260,9 +263,9 @@ struct layout_interface *get_default_master_layout()
     return layout_list;
 }
 
-static int get_tiled_toplevel_array(struct cwc_output *output,
-                                    struct cwc_toplevel **toplevels,
-                                    int array_len)
+int cwc_output_get_tiled_toplevel_array(struct cwc_output *output,
+                                        struct cwc_toplevel **toplevels,
+                                        int array_len)
 {
     int i = 0;
     struct cwc_container *container;
@@ -273,6 +276,9 @@ static int get_tiled_toplevel_array(struct cwc_output *output,
             cwc_container_get_front_toplevel(container);
         if (cwc_toplevel_is_tileable(front))
             toplevels[i++] = front;
+
+        /* force to render even when occluded so that we can commit the size */
+        cwc_toplevel_surface_send_frame_done(front);
 
         // sanity check
         if (i >= array_len - 1)
@@ -292,7 +298,7 @@ void master_arrange_update(struct cwc_output *output)
     struct master_state *state = &info->master_state;
 
     struct cwc_toplevel *tiled_visible[50];
-    int i = get_tiled_toplevel_array(output, tiled_visible, 50);
+    int i = cwc_output_get_tiled_toplevel_array(output, tiled_visible, 50);
 
     if (i >= 1)
         state->current_layout->arrange(tiled_visible, i, output, state);
@@ -307,7 +313,7 @@ static void _master_resize(struct cwc_output *output,
     struct layout_interface *layout = state->current_layout;
 
     struct cwc_toplevel *tiled_visible[50];
-    int i = get_tiled_toplevel_array(output, tiled_visible, 50);
+    int i = cwc_output_get_tiled_toplevel_array(output, tiled_visible, 50);
 
     if (layout->resize_update && stage == UPDATE)
         layout->resize_update(tiled_visible, i, cursor, state);

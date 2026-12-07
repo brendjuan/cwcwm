@@ -49,7 +49,6 @@ struct cwc_server {
 
     struct wlr_xdg_shell *xdg_shell;
     struct wl_listener new_xdg_toplevel_l;
-    struct wl_listener new_xdg_popup_l;
 
 #ifdef CWC_XWAYLAND
     struct wlr_xwayland *xwayland;
@@ -65,6 +64,9 @@ struct cwc_server {
     struct wl_event_source *x11_abs_fd_source;
     struct wl_event_source *xwayland_satellite_exit_source;
 #endif // CWC_XWAYLAND
+
+    struct wlr_server_decoration_manager *server_decoration_manager;
+    struct wl_listener new_server_decoration_l;
 
     struct wlr_xdg_decoration_manager_v1 *xdg_decoration_manager;
     struct wl_listener new_decoration_l;
@@ -140,7 +142,6 @@ struct cwc_server {
     // server wide state
     struct cwc_container *insert_marked; // managed by container.c
     struct cwc_output *focused_output;   // managed by output.c
-    int resize_count;                    // frame synchronization
 };
 
 /* global server instance from main */

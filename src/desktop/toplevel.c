@@ -45,6 +45,7 @@
 #include "cwc/desktop/layer_shell.h"
 #include "cwc/desktop/output.h"
 #include "cwc/desktop/toplevel.h"
+#include "cwc/desktop/transaction.h"
 #include "cwc/input/cursor.h"
 #include "cwc/input/keyboard.h"
 #include "cwc/input/seat.h"
@@ -57,6 +58,8 @@
 #include "cwc/signal.h"
 #include "cwc/types.h"
 #include "cwc/util.h"
+
+static struct wl_listener config_commit_l;
 
 //=============== XDG SHELL ====================
 
@@ -226,6 +229,12 @@ static void _decide_should_tiled_part2(struct cwc_toplevel *toplevel)
         || cwc_toplevel_is_floating(toplevel))
         return;
 
+    if (cwc_toplevel_is_visible(toplevel) && !cwc_toplevel_is_x11(toplevel)) {
+        cont->opacity_before = cont->opacity;
+        cwc_container_set_opacity(cont, 0);
+        cont->initializing = true;
+    }
+
     switch (cont->output->state->tag_info[cont->workspace].layout_mode) {
     case CWC_LAYOUT_FLOATING:
         return;
@@ -365,45 +374,29 @@ static void on_surface_commit(struct wl_listener *listener, void *data)
         return;
     }
 
-    if (toplevel->resize_serial
-        && toplevel->resize_serial
-               <= toplevel->xdg_toplevel->base->current.configure_serial) {
-        server.resize_count--;
-        toplevel->resize_serial = 0;
+    if (!container)
+        return;
+
+    if (container->initializing && !toplevel->resize_serial) {
+        cwc_container_set_opacity(container, container->opacity_before);
+        container->initializing = false;
     }
 
-    /* nothing to do when geometry is unchanged */
+    if (toplevel->resize_serial) {
+        transaction_check_commit(toplevel);
+        cwc_toplevel_surface_send_frame_done(toplevel);
+        return;
+    }
+
     struct wlr_box geom = cwc_toplevel_get_geometry(toplevel);
-    if (wlr_box_equal(&geom, &toplevel->geometry))
+    if (wlr_box_equal(&geom, &toplevel->current.geom))
         return;
-    toplevel->geometry = geom;
+    toplevel->current.geom = geom;
 
-    if (!container || toplevel->xdg_toplevel->current.resizing
-        || cwc_container_get_front_toplevel(container) != toplevel
-        || !cwc_output_is_exist(container->output)
-        || !cwc_toplevel_is_mapped(toplevel))
-        return;
-
-    int thickness = cwc_border_get_thickness(&container->border);
-
-    if (cwc_toplevel_is_fullscreen(toplevel))
-        return;
-
-    if (cwc_toplevel_is_maximized(toplevel)) {
-        cwc_toplevel_set_maximized(toplevel, true);
-    } else if (!cwc_toplevel_is_floating(toplevel)) {
-        /* adjust clipping to follow the tiled size */
-        int gaps          = cwc_container_get_gaps(container);
-        int outside_width = (thickness + gaps) * 2;
-        geom.width        = container->width - outside_width;
-        geom.height       = container->height - outside_width;
-        wlr_scene_subsurface_tree_set_clip(&toplevel->surf_tree->node, &geom);
-    } else {
-        /* follow geometry when floating */
+    /* follow geometry when floating */
+    if (cwc_toplevel_is_floating(toplevel)) {
         cwc_toplevel_set_size_surface(toplevel, geom.width, geom.height);
-        wlr_scene_subsurface_tree_set_clip(&toplevel->surf_tree->node, &geom);
-        cwc_border_resize(&container->border, geom.width + thickness * 2,
-                          geom.height + thickness * 2);
+        return;
     }
 }
 
@@ -452,9 +445,11 @@ static void on_request_resize(struct wl_listener *listener, void *data)
         wl_container_of(listener, toplevel, request_resize_l);
 
     uint32_t edges = 0;
+#ifdef CWC_XWAYLAND
     if (cwc_toplevel_is_x11(toplevel))
         edges = ((struct wlr_xwayland_resize_event *)data)->edges;
     else
+#endif /* ifdef CWC_XWAYLAND */
         edges = ((struct wlr_xdg_toplevel_resize_event *)data)->edges;
 
     cwc_toplevel_focus(toplevel, true);
@@ -506,6 +501,7 @@ static void on_toplevel_destroy(struct wl_listener *listener, void *data)
         wl_list_remove(&toplevel->map_l.link);
         wl_list_remove(&toplevel->unmap_l.link);
         wl_list_remove(&toplevel->commit_l.link);
+        wl_list_remove(&toplevel->popup_l.link);
         free(toplevel->xdg_tag);
         free(toplevel->xdg_description);
     }
@@ -633,11 +629,13 @@ static void on_new_xdg_toplevel(struct wl_listener *listener, void *data)
     toplevel->map_l.notify    = on_surface_map;
     toplevel->unmap_l.notify  = on_surface_unmap;
     toplevel->commit_l.notify = on_surface_commit;
+    toplevel->popup_l.notify  = on_new_xdg_popup;
     wl_signal_add(&xdg_toplevel->base->surface->events.map, &toplevel->map_l);
     wl_signal_add(&xdg_toplevel->base->surface->events.unmap,
                   &toplevel->unmap_l);
     wl_signal_add(&xdg_toplevel->base->surface->events.commit,
                   &toplevel->commit_l);
+    wl_signal_add(&xdg_toplevel->base->events.new_popup, &toplevel->popup_l);
 
     cwc_toplevel_init_common_stuff(toplevel);
 }
@@ -650,8 +648,38 @@ static void on_popup_destroy(struct wl_listener *listener, void *data)
 
     wl_list_remove(&popup->popup_commit_l.link);
     wl_list_remove(&popup->popup_destroy_l.link);
+    wl_list_remove(&popup->popup_reposition_l.link);
+    wl_list_remove(&popup->popup_new_popup_l.link);
 
     free(popup);
+}
+
+static void unconstraint_popup(struct cwc_popup *popup,
+                               struct wlr_surface *parent)
+{
+    struct cwc_toplevel *toplevel = cwc_toplevel_try_from_wlr_surface(parent);
+    struct wlr_layer_surface_v1 *layersurf =
+        wlr_layer_surface_v1_try_from_wlr_surface(parent);
+
+    struct wlr_box box = {0};
+    struct wlr_scene_node *node;
+    if (toplevel) {
+        box  = toplevel->container->output->output_layout_box;
+        node = &toplevel->container->tree->node;
+    } else if (layersurf) {
+        struct cwc_layer_surface *l = layersurf->data;
+        node                        = &l->scene_layer->tree->node;
+        box                         = l->output->output_layout_box;
+        box.x                       = 0;
+        box.y                       = 0;
+    } else {
+        unreachable_();
+        return;
+    }
+    box.x -= node->x;
+    box.y -= node->y;
+
+    wlr_xdg_popup_unconstrain_from_box(popup->xdg_popup, &box);
 }
 
 static void on_popup_commit(struct wl_listener *listener, void *data)
@@ -674,13 +702,25 @@ static void on_popup_commit(struct wl_listener *listener, void *data)
     struct cwc_toplevel *toplevel          = NULL;
     struct wlr_layer_surface_v1 *layersurf = NULL;
 
-    // TODO: also unconstraint if parent is the popup
-    struct wlr_scene_tree *parent_stree;
+    struct wlr_scene_tree *parent_stree         = NULL;
     struct wlr_scene_tree *parent_stree_capture = NULL;
     if (parent_popup) {
         struct cwc_popup *parent_popup_cwc = parent_popup->base->data;
         parent_stree                       = parent_popup_cwc->scene_tree;
         parent_stree_capture = parent_popup_cwc->capture_scene_tree;
+
+        /* walk through all the parent until it found layershell/toplevel */
+        struct wlr_surface *ancestor = xdg_popup->parent;
+        while (ancestor) {
+            struct wlr_xdg_popup *parent_popup_temp =
+                wlr_xdg_popup_try_from_wlr_surface(ancestor);
+            if (parent_popup_temp) {
+                ancestor = parent_popup_temp->parent;
+            } else {
+                unconstraint_popup(popup, ancestor);
+                break;
+            }
+        }
 
         goto create_popup;
     }
@@ -688,28 +728,17 @@ static void on_popup_commit(struct wl_listener *listener, void *data)
     toplevel  = cwc_toplevel_try_from_wlr_surface(xdg_popup->parent);
     layersurf = wlr_layer_surface_v1_try_from_wlr_surface(xdg_popup->parent);
 
-    struct wlr_box box = {0};
-    struct wlr_scene_node *node;
     if (toplevel) {
         parent_stree         = toplevel->container->popup_tree;
         parent_stree_capture = toplevel->capture_scene_tree;
-        box                  = toplevel->container->output->output_layout_box;
-        node                 = &toplevel->container->tree->node;
     } else if (layersurf) {
         struct cwc_layer_surface *l = layersurf->data;
-        node                        = &l->scene_layer->tree->node;
         parent_stree                = l->popup_tree;
-        box                         = l->output->output_layout_box;
-        box.x                       = 0;
-        box.y                       = 0;
     } else {
-        unreachable_();
         return;
     }
-    box.x -= node->x;
-    box.y -= node->y;
 
-    wlr_xdg_popup_unconstrain_from_box(xdg_popup, &box);
+    unconstraint_popup(popup, xdg_popup->parent);
 
 create_popup:
     popup->scene_tree =
@@ -724,6 +753,17 @@ create_popup:
     wlr_xdg_surface_schedule_configure(xdg_popup->base);
 }
 
+static void on_popup_reposition(struct wl_listener *listener, void *data)
+{
+    struct cwc_popup *popup =
+        wl_container_of(listener, popup, popup_reposition_l);
+
+    if (!popup->xdg_popup->parent)
+        return;
+
+    unconstraint_popup(popup, popup->xdg_popup->parent);
+}
+
 void on_new_xdg_popup(struct wl_listener *listener, void *data)
 {
     struct wlr_xdg_popup *xdg_popup = data;
@@ -736,11 +776,17 @@ void on_new_xdg_popup(struct wl_listener *listener, void *data)
     cwc_log(CWC_DEBUG, "new xdg_popup for parent %p: %p", xdg_popup->parent,
             popup);
 
-    popup->popup_destroy_l.notify = on_popup_destroy;
-    popup->popup_commit_l.notify  = on_popup_commit;
+    popup->popup_destroy_l.notify    = on_popup_destroy;
+    popup->popup_commit_l.notify     = on_popup_commit;
+    popup->popup_new_popup_l.notify  = on_new_xdg_popup;
+    popup->popup_reposition_l.notify = on_popup_reposition;
     wl_signal_add(&popup->xdg_popup->events.destroy, &popup->popup_destroy_l);
     wl_signal_add(&popup->xdg_popup->base->surface->events.commit,
                   &popup->popup_commit_l);
+    wl_signal_add(&popup->xdg_popup->base->events.new_popup,
+                  &popup->popup_new_popup_l);
+    wl_signal_add(&popup->xdg_popup->events.reposition,
+                  &popup->popup_reposition_l);
 }
 
 struct cwc_toplevel *wlr_xdg_popup_get_cwc_toplevel(struct wlr_xdg_popup *popup)
@@ -827,9 +873,7 @@ void setup_xdg_shell(struct cwc_server *s)
 {
     s->xdg_shell                 = wlr_xdg_shell_create(s->wl_display, 7);
     s->new_xdg_toplevel_l.notify = on_new_xdg_toplevel;
-    s->new_xdg_popup_l.notify    = on_new_xdg_popup;
     wl_signal_add(&s->xdg_shell->events.new_toplevel, &s->new_xdg_toplevel_l);
-    wl_signal_add(&s->xdg_shell->events.new_popup, &s->new_xdg_popup_l);
 
     s->xdg_activation            = wlr_xdg_activation_v1_create(s->wl_display);
     s->request_activate_l.notify = on_activation_request_activate;
@@ -858,7 +902,6 @@ void setup_xdg_shell(struct cwc_server *s)
 void cleanup_xdg_shell(struct cwc_server *s)
 {
     wl_list_remove(&s->new_xdg_toplevel_l.link);
-    wl_list_remove(&s->new_xdg_popup_l.link);
 
     wl_list_remove(&s->request_activate_l.link);
 
@@ -1029,10 +1072,13 @@ static void on_decoration_destroy(struct wl_listener *listener, void *data)
 static void on_new_toplevel_decoration(struct wl_listener *listener, void *data)
 {
     struct wlr_xdg_toplevel_decoration_v1 *deco = data;
-    struct cwc_toplevel_decoration *cwc_deco    = malloc(sizeof(*cwc_deco));
     struct cwc_toplevel *toplevel =
         cwc_toplevel_try_from_wlr_surface(deco->toplevel->base->surface);
-    toplevel->decoration = cwc_deco;
+    if (!toplevel)
+        return;
+
+    struct cwc_toplevel_decoration *cwc_deco = malloc(sizeof(*cwc_deco));
+    toplevel->decoration                     = cwc_deco;
 
     cwc_deco->base                         = deco;
     cwc_deco->mode                         = g_config.default_decoration_mode;
@@ -1042,11 +1088,30 @@ static void on_new_toplevel_decoration(struct wl_listener *listener, void *data)
     wl_signal_add(&deco->events.destroy, &cwc_deco->destroy_l);
 }
 
-void setup_decoration_manager(struct cwc_server *s)
+static void on_config_commit(struct wl_listener *listener, void *data)
 {
     wlr_server_decoration_manager_set_default_mode(
+        server.server_decoration_manager, g_config.default_decoration_mode);
+}
+
+static void on_new_server_decoration(struct wl_listener *listener, void *data)
+{
+    struct wlr_server_decoration *deco = data;
+    // xxx: idk what to do yet
+}
+
+void setup_decoration_manager(struct cwc_server *s)
+{
+    s->server_decoration_manager =
         wlr_server_decoration_manager_create(s->wl_display),
-        WLR_SERVER_DECORATION_MANAGER_MODE_SERVER);
+
+    on_config_commit(NULL, NULL);
+    config_commit_l.notify = on_config_commit;
+    wl_signal_add(&g_config.events.commit, &config_commit_l);
+
+    s->new_server_decoration_l.notify = on_new_server_decoration;
+    wl_signal_add(&s->server_decoration_manager->events.new_decoration,
+                  &s->new_server_decoration_l);
 
     s->xdg_decoration_manager =
         wlr_xdg_decoration_manager_v1_create(s->wl_display);
@@ -1058,6 +1123,8 @@ void setup_decoration_manager(struct cwc_server *s)
 
 void cleanup_decoration_manager(struct cwc_server *s)
 {
+    wl_list_remove(&config_commit_l.link);
+    wl_list_remove(&s->new_server_decoration_l.link);
     wl_list_remove(&s->new_decoration_l.link);
 }
 
@@ -1288,12 +1355,11 @@ struct wlr_box cwc_toplevel_get_geometry(struct cwc_toplevel *toplevel)
 
 void cwc_toplevel_set_size_surface(struct cwc_toplevel *toplevel, int w, int h)
 {
-    int gaps = cwc_container_get_gaps(toplevel->container);
-    int outside_width =
-        (cwc_border_get_thickness(&toplevel->container->border) + gaps) * 2;
+    int decorator_width =
+        cwc_container_get_decorator_width(toplevel->container);
 
-    cwc_container_set_size(toplevel->container, w + outside_width,
-                           h + outside_width);
+    cwc_container_set_size(toplevel->container, w + decorator_width,
+                           h + decorator_width);
 }
 
 void cwc_toplevel_set_position(struct cwc_toplevel *toplevel, int x, int y)

@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <wayland-server-core.h>
 #include <wayland-util.h>
+#include <wlr/util/edges.h>
 
 #include "cwc/desktop/output.h"
 #include "cwc/desktop/toplevel.h"
@@ -26,7 +27,6 @@
 #include "cwc/layout/bsp.h"
 #include "cwc/layout/container.h"
 #include "cwc/util.h"
-#include "wlr/util/edges.h"
 
 static inline struct bsp_node *
 bsp_node_get_sibling(struct bsp_node *parent_node, struct bsp_node *me)
@@ -108,6 +108,12 @@ static inline void bsp_node_leaf_configure(
                == CWC_LAYOUT_BSP) {
         struct wlr_box box = {x, y, width, height};
         cwc_container_set_box_gap(container, &box);
+
+        struct cwc_toplevel *front =
+            cwc_container_get_front_toplevel(container);
+
+        /* force to render even when occluded so that we can commit the size */
+        cwc_toplevel_surface_send_frame_done(front);
     }
 
     bsp_node_set_position(node, x, y);
